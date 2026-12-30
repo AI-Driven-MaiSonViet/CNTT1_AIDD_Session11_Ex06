@@ -26,6 +26,18 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+const pad2 = (value) => String(value).padStart(2, '0');
+
+const localBookingTime = (now) => ({
+  date: `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`,
+  time: `${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
+});
+
+const startsAfter = (booking, current) =>
+  booking.date > current.date || (booking.date === current.date && booking.startTime > current.time);
+
+const CANCELLATION_TOO_LATE = {error: 'Không thể hủy lịch đã bắt đầu hoặc đã qua'};
+
 const send = (response, status, body) => {
   response.writeHead(status, {'content-type': 'application/json; charset=utf-8'});
   response.end(JSON.stringify(body));
@@ -196,26 +208,21 @@ createServer(async (request, response) => {
     const existing = db.prepare('SELECT id, status, series_id AS seriesId, date, start_time AS startTime FROM bookings WHERE id = ?').get(bookingId);
     if (!existing) return send(response, 404, {error: 'Không tìm thấy lịch đặt'});
 
-    const now = new Date();
-    const twoDigits = (value) => String(value).padStart(2, '0');
-    const date = `${now.getFullYear()}-${twoDigits(now.getMonth() + 1)}-${twoDigits(now.getDate())}`;
-    const time = `${twoDigits(now.getHours())}:${twoDigits(now.getMinutes())}`;
-    const notStarted = (booking) => booking.date > date || (booking.date === date && booking.startTime > time);
-    const tooLate = {error: 'Không thể hủy lịch đã bắt đầu hoặc đã qua'};
+    const current = localBookingTime(new Date());
 
     let cancelledIds = [];
     if (scope === 'following' && existing.seriesId) {
       const candidates = db
         .prepare("SELECT id, date, start_time AS startTime FROM bookings WHERE series_id = ? AND date >= ? AND status = 'booked' ORDER BY date ASC, id ASC")
         .all(existing.seriesId, existing.date);
-      cancelledIds = candidates.filter(notStarted).map((row) => row.id);
-      if (candidates.length > 0 && cancelledIds.length === 0) return send(response, 409, tooLate);
+      cancelledIds = candidates.filter((row) => startsAfter(row, current)).map((row) => row.id);
+      if (candidates.length > 0 && cancelledIds.length === 0) return send(response, 409, CANCELLATION_TOO_LATE);
       if (cancelledIds.length > 0) {
         const placeholders = cancelledIds.map(() => '?').join(', ');
         db.prepare(`UPDATE bookings SET status = 'cancelled' WHERE id IN (${placeholders})`).run(...cancelledIds);
       }
     } else {
-      if (!notStarted(existing)) return send(response, 409, tooLate);
+      if (!startsAfter(existing, current)) return send(response, 409, CANCELLATION_TOO_LATE);
       if (existing.status === 'booked') {
         db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").run(bookingId);
         cancelledIds = [bookingId];
