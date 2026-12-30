@@ -193,22 +193,29 @@ createServer(async (request, response) => {
       if (parsed?.scope === 'following') scope = 'following';
     }
 
-    const existing = db.prepare('SELECT id, status, series_id AS seriesId, date FROM bookings WHERE id = ?').get(bookingId);
+    const existing = db.prepare('SELECT id, status, series_id AS seriesId, date, start_time AS startTime FROM bookings WHERE id = ?').get(bookingId);
     if (!existing) return send(response, 404, {error: 'Không tìm thấy lịch đặt'});
+
+    const now = new Date();
+    const twoDigits = (value) => String(value).padStart(2, '0');
+    const date = `${now.getFullYear()}-${twoDigits(now.getMonth() + 1)}-${twoDigits(now.getDate())}`;
+    const time = `${twoDigits(now.getHours())}:${twoDigits(now.getMinutes())}`;
+    const notStarted = (booking) => booking.date > date || (booking.date === date && booking.startTime > time);
+    const tooLate = {error: 'Không thể hủy lịch đã bắt đầu hoặc đã qua'};
 
     let cancelledIds = [];
     if (scope === 'following' && existing.seriesId) {
-      cancelledIds = db
-        .prepare("SELECT id FROM bookings WHERE series_id = ? AND date >= ? AND status = 'booked' ORDER BY date ASC, id ASC")
-        .all(existing.seriesId, existing.date)
-        .map((row) => row.id);
+      const candidates = db
+        .prepare("SELECT id, date, start_time AS startTime FROM bookings WHERE series_id = ? AND date >= ? AND status = 'booked' ORDER BY date ASC, id ASC")
+        .all(existing.seriesId, existing.date);
+      cancelledIds = candidates.filter(notStarted).map((row) => row.id);
+      if (candidates.length > 0 && cancelledIds.length === 0) return send(response, 409, tooLate);
       if (cancelledIds.length > 0) {
-        db.prepare("UPDATE bookings SET status = 'cancelled' WHERE series_id = ? AND date >= ? AND status = 'booked'").run(
-          existing.seriesId,
-          existing.date,
-        );
+        const placeholders = cancelledIds.map(() => '?').join(', ');
+        db.prepare(`UPDATE bookings SET status = 'cancelled' WHERE id IN (${placeholders})`).run(...cancelledIds);
       }
     } else {
+      if (!notStarted(existing)) return send(response, 409, tooLate);
       if (existing.status === 'booked') {
         db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").run(bookingId);
         cancelledIds = [bookingId];
